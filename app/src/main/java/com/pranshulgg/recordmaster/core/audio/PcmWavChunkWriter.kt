@@ -19,6 +19,10 @@ class PcmWavChunkWriter {
     @Volatile
     private var peakAmplitude = 0
 
+    @Volatile
+    var readFailed = false
+        private set
+
     private var audioRecord: AudioRecord? = null
     private var randomAccessFile: RandomAccessFile? = null
     private var readerThread: Thread? = null
@@ -101,6 +105,7 @@ class PcmWavChunkWriter {
             this.channels = channels
             this.dataBytes = 0L
             this.peakAmplitude = 0
+            this.readFailed = false
             this.running = true
 
             val thread = Thread { readLoop(activeRecord, activeRaf, bufferSize, captureAllowed) }
@@ -194,6 +199,7 @@ class PcmWavChunkWriter {
         } catch (_: Exception) {
             // A closed record/file during stop() ends the loop; no extra cleanup here.
         } finally {
+            readFailed = running && captureAllowed()
             running = false
         }
     }
