@@ -169,7 +169,7 @@ Capture requires `RECORD_AUDIO`, fresh MediaProjection consent and a media-proje
 
 ## Build and install a CI preview
 
-Open the fork’s **Actions → Flambo Android CI**. Pushes to the feature branch and pull requests start the workflow automatically. Select **Run workflow** and the feature branch for a manual build. The workflow initializes submodules, uses JDK 21 with Android SDK 36, NDK 27.0.12077973 and CMake 3.22.1, then runs the JVM tests and Android lint. It builds and verifies a single APK for arm64-v8a, armeabi-v7a and x86_64.
+Open the fork’s **Actions** tab and select the Android workflow from [`build.yaml`](.github/workflows/build.yaml). The sidebar shows **Flambo 2.0 CI** when the default branch still uses the upstream workflow name. Pushes to the feature branch and pull requests start the workflow automatically. Select **Run workflow** and the feature branch for a manual build. The workflow initializes submodules, uses JDK 21 with Android SDK 36, NDK 27.0.12077973 and CMake 3.22.1, then runs the JVM tests and Android lint. It builds and verifies a single APK for arm64-v8a, armeabi-v7a and x86_64.
 
 Open a successful run and download the **Flambo-universal** artifact from **Artifacts**. Extract `Flambo-universal.apk` and compare its SHA-256 against `Flambo-universal.apk.sha256`. Open the APK on your device and allow installs from that source if Android prompts you. Artifacts are available for 14 days.
 
