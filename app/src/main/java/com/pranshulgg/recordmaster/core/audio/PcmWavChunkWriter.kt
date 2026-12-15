@@ -6,6 +6,9 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import java.io.File
 import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Records one PCM chunk directly into a WAV file. A 44-byte header is reserved
@@ -16,8 +19,7 @@ class PcmWavChunkWriter {
     @Volatile
     private var running = false
 
-    @Volatile
-    private var peakAmplitude = 0
+    private val peakAmplitude = AtomicInteger()
 
     @Volatile
     var readFailed = false
@@ -104,11 +106,11 @@ class PcmWavChunkWriter {
             this.sampleRate = sampleRate
             this.channels = channels
             this.dataBytes = 0L
-            this.peakAmplitude = 0
+            peakAmplitude.set(0)
             this.readFailed = false
             this.running = true
 
-            val thread = Thread { readLoop(activeRecord, activeRaf, bufferSize, captureAllowed) }
+            val thread = Thread { readLoop(activeRecord, activeRaf, sampleRate, channels, captureAllowed) }
             thread.isDaemon = true
             this.readerThread = thread
             thread.start()
@@ -122,7 +124,7 @@ class PcmWavChunkWriter {
             this.sampleRate = 0
             this.channels = 0
             this.dataBytes = 0L
-            this.peakAmplitude = 0
+            peakAmplitude.set(0)
             this.running = false
             runCatching { file.delete() }
             return false
@@ -166,7 +168,7 @@ class PcmWavChunkWriter {
         sampleRate = 0
         channels = 0
         dataBytes = 0L
-        peakAmplitude = 0
+        peakAmplitude.set(0)
         running = false
 
         if (rate <= 0 || count <= 0) return 0L
@@ -174,24 +176,31 @@ class PcmWavChunkWriter {
         return (frames * 1000L / rate).coerceAtLeast(0L)
     }
 
-    /** Latest 16-bit peak observed by the reader loop, in 0..32767. */
-    fun peekAmplitude(): Int = peakAmplitude.coerceIn(0, 32767)
+    /** Largest captured peak between meter updates, in 0..32768. */
+    fun takePeakAmplitude(): Int = peakAmplitude.getAndSet(0)
 
     private fun readLoop(
         record: AudioRecord,
         raf: RandomAccessFile,
-        bufferSize: Int,
+        sampleRate: Int,
+        channels: Int,
         captureAllowed: () -> Boolean
     ) {
-        val buffer = ByteArray(bufferSize)
+        val samples = ShortArray((sampleRate / 20) * channels)
+        val bytes = ByteArray(samples.size * Short.SIZE_BYTES)
+        val littleEndian = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
         try {
             while (running && captureAllowed()) {
-                val read = record.read(buffer, 0, buffer.size)
+                val read = record.read(samples, 0, samples.size)
                 if (!captureAllowed()) break
                 if (read > 0) {
-                    raf.write(buffer, 0, read)
-                    dataBytes += read.toLong()
-                    peakAmplitude = peakOf(buffer, read)
+                    littleEndian.clear()
+                    littleEndian.put(samples, 0, read)
+                    val byteCount = read * Short.SIZE_BYTES
+                    raf.write(bytes, 0, byteCount)
+                    dataBytes += byteCount
+                    val peak = peakOf(samples, read)
+                    peakAmplitude.updateAndGet { maxOf(it, peak) }
                 } else if (read < 0) {
                     break
                 }
@@ -204,18 +213,12 @@ class PcmWavChunkWriter {
         }
     }
 
-    private fun peakOf(buffer: ByteArray, length: Int): Int {
+    private fun peakOf(samples: ShortArray, length: Int): Int {
         var peak = 0
-        var index = 0
-        while (index + 1 < length) {
-            val raw = (buffer[index].toInt() and 0xFF) or
-                ((buffer[index + 1].toInt() and 0xFF) shl 8)
-            val sample = raw.toShort().toInt()
-            val magnitude = if (sample < 0) -sample else sample
-            if (magnitude > peak) peak = magnitude
-            index += 2
+        for (index in 0 until length) {
+            peak = maxOf(peak, kotlin.math.abs(samples[index].toInt()))
         }
-        return peak.coerceAtMost(32767)
+        return peak
     }
 
     private fun releaseQuietly(record: AudioRecord?, raf: RandomAccessFile?) {
