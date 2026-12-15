@@ -1,7 +1,11 @@
 package com.pranshulgg.recordmaster.screens
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionConfig
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -21,6 +25,7 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -29,6 +34,7 @@ import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -52,6 +58,9 @@ import com.pranshulgg.recordmaster.RecordMasterApp
 import com.pranshulgg.recordmaster.core.domain.MicrophoneInput
 import com.pranshulgg.recordmaster.core.playback.ReviewController
 import com.pranshulgg.recordmaster.core.record.PauseReason
+import com.pranshulgg.recordmaster.core.record.PlaybackApp
+import com.pranshulgg.recordmaster.core.record.PlaybackApps
+import com.pranshulgg.recordmaster.core.record.PlaybackSource
 import com.pranshulgg.recordmaster.ui.components.ConfirmDialog
 import com.pranshulgg.recordmaster.ui.components.Symbol
 import com.pranshulgg.recordmaster.ui.expressive.ExpressiveMotion
@@ -60,8 +69,10 @@ import com.pranshulgg.recordmaster.ui.expressive.pressSpring
 import com.pranshulgg.recordmaster.ui.expressive.standardSpring
 import com.pranshulgg.recordmaster.ui.expressive.tapFeedbackDurationMillis
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -92,6 +103,8 @@ fun RecordingScreen(onDone: () -> Unit) {
     val coroutineScope = rememberCoroutineScope()
 
     val isRecording = recorderState.isRecording
+    val playbackStarting by controller.playbackStarting.collectAsState()
+    val recordingError by controller.lastStartError.collectAsState()
     val isPaused = recorderState.isPaused
     val pausedDueToInterruption =
         isPaused && recorderState.pauseReason == PauseReason.INTERRUPTION
@@ -99,6 +112,16 @@ fun RecordingScreen(onDone: () -> Unit) {
 
     var screenTitle by remember { mutableStateOf(mainTitle) }
     var isStarting by remember { mutableStateOf(false) }
+    var permissionsInFlight by rememberSaveable { mutableStateOf(false) }
+    var internalAudio by rememberSaveable { mutableStateOf(false) }
+    var singleApplication by rememberSaveable { mutableStateOf(false) }
+    var showApplicationPicker by rememberSaveable { mutableStateOf(false) }
+    val playbackPrefs = remember(app) { app.getSharedPreferences("playback_source", Context.MODE_PRIVATE) }
+    var selectedPackage by remember {
+        mutableStateOf(playbackPrefs.getString("package_name", null))
+    }
+    var selectedApp by remember { mutableStateOf<PlaybackApp?>(null) }
+    val sourceControlsEnabled = !isRecording && !isStarting && !permissionsInFlight && !playbackStarting
     var showConfirmDeleteDialog by remember { mutableStateOf(false) }
     var showMicrophonePicker by remember { mutableStateOf(false) }
     var microphoneOptions by remember { mutableStateOf(listOf(MicrophoneInput.DEFAULT)) }
@@ -114,8 +137,48 @@ fun RecordingScreen(onDone: () -> Unit) {
         }
     }
 
+    LaunchedEffect(selectedPackage) {
+        val packageName = selectedPackage
+        selectedApp = withContext(Dispatchers.IO) {
+            packageName?.let { PlaybackApps(app).find(it) }
+        }
+    }
+    LaunchedEffect(recordingError) {
+        recordingError?.let { showSnack(it) }
+    }
+
+    val projectionPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        permissionsInFlight = false
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            val source = if (singleApplication) PlaybackSource.Single(selectedPackage.orEmpty())
+                else PlaybackSource.All
+            controller.requestPlayback(data, source)
+        } else {
+            coroutineScope.launch { showSnack(context.getString(R.string.playback_projection_denied)) }
+        }
+    }
+
     fun startNow() {
         if (isStarting) return
+        if (internalAudio && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val manager = context.getSystemService(MediaProjectionManager::class.java)
+                val consent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+                } else {
+                    manager.createScreenCaptureIntent()
+                }
+                projectionPermission.launch(consent)
+            } catch (_: RuntimeException) {
+                permissionsInFlight = false
+                coroutineScope.launch { showSnack(context.getString(R.string.playback_start_error)) }
+            }
+            return
+        }
+        permissionsInFlight = false
         isStarting = true
         coroutineScope.launch {
             try {
@@ -125,7 +188,7 @@ fun RecordingScreen(onDone: () -> Unit) {
                         .getOrDefault(mainTitle)
                     screenTitle = title
                     mainTitle = title
-                } else {
+                } else if (controller.lastStartError.value == null) {
                     showSnack("Could not start recorder")
                 }
             } finally {
@@ -166,6 +229,7 @@ fun RecordingScreen(onDone: () -> Unit) {
             if (granted) {
                 startAfterNotificationPermission()
             } else {
+                permissionsInFlight = false
                 coroutineScope.launch {
                     showSnack("Location permission denied. Turn off Location tagging in Settings to record.")
                 }
@@ -192,8 +256,12 @@ fun RecordingScreen(onDone: () -> Unit) {
             if (granted) {
                 startAfterLocationPermission()
             } else {
+                permissionsInFlight = false
                 coroutineScope.launch {
-                    showSnack("Mic permission is required to record")
+                    showSnack(
+                        if (internalAudio) context.getString(R.string.playback_permission_required)
+                        else "Mic permission is required to record"
+                    )
                 }
             }
         }
@@ -265,7 +333,7 @@ fun RecordingScreen(onDone: () -> Unit) {
                 },
                 actions = {
                     if (isRecording) {
-                        IconButton(
+                        if (recorderState.playbackLabel == null) IconButton(
                             shapes = IconButtonDefaults.shapes(),
                             onClick = { openMicrophonePicker() }
                         ) {
@@ -332,15 +400,86 @@ fun RecordingScreen(onDone: () -> Unit) {
                     .padding(14.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-
-
+                if (!isRecording && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    Column(Modifier.fillMaxWidth()) {
+                        Text(stringResource(R.string.playback_source), style = MaterialTheme.typography.labelLarge)
+                        Row(
+                            Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilterChip(
+                                selected = !internalAudio,
+                                enabled = sourceControlsEnabled,
+                                onClick = { internalAudio = false },
+                                label = { Text(stringResource(R.string.playback_microphone)) }
+                            )
+                            FilterChip(
+                                selected = internalAudio,
+                                enabled = sourceControlsEnabled,
+                                onClick = { internalAudio = true },
+                                label = { Text(stringResource(R.string.playback_internal)) }
+                            )
+                        }
+                        if (internalAudio) {
+                            Row(
+                                Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                FilterChip(
+                                    selected = !singleApplication,
+                                    enabled = sourceControlsEnabled,
+                                    onClick = { singleApplication = false },
+                                    label = { Text(stringResource(R.string.playback_all_apps)) }
+                                )
+                                FilterChip(
+                                    selected = singleApplication,
+                                    enabled = sourceControlsEnabled,
+                                    onClick = {
+                                        singleApplication = true
+                                        if (selectedPackage == null) showApplicationPicker = true
+                                    },
+                                    label = { Text(stringResource(R.string.playback_single_app)) }
+                                )
+                            }
+                            if (singleApplication) {
+                                TextButton(
+                                    enabled = sourceControlsEnabled,
+                                    onClick = { showApplicationPicker = true }
+                                ) {
+                                    selectedApp?.let {
+                                        PlaybackAppIcon(it.icon)
+                                        Spacer(Modifier.width(8.dp))
+                                    }
+                                    Text(selectedApp?.label ?: selectedPackage
+                                        ?: stringResource(R.string.playback_select_app))
+                                }
+                            }
+                            Text(
+                                stringResource(R.string.playback_capture_policy),
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
+                    if (showApplicationPicker && sourceControlsEnabled) {
+                        PlaybackSourcePicker(
+                            selectedPackage = selectedPackage,
+                            onSelected = { selected ->
+                                selectedPackage = selected.packageName
+                                selectedApp = selected
+                                playbackPrefs.edit().putString("package_name", selected.packageName).apply()
+                                showApplicationPicker = false
+                            },
+                            onDismiss = { showApplicationPicker = false }
+                        )
+                    }
+                }
 
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .then(
                             if (isPaused) Modifier.weight(1f, fill = true).heightIn(min = 140.dp)
-                            else Modifier.fillMaxHeight(fraction = 0.7f)
+                            else Modifier.weight(1f)
                         )
                         .clip(MaterialTheme.shapes.extraLarge)
                         .background(MaterialTheme.colorScheme.surfaceContainer),
@@ -408,13 +547,19 @@ fun RecordingScreen(onDone: () -> Unit) {
                     Text(text = formatElapsed(elapsedSeconds), fontSize = 40.sp, color = MaterialTheme.colorScheme.secondary)
                 }
                 if (isRecording) {
-                    Text(
-                        text = "Input: ${recorderState.input.displayName}",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        recorderState.playbackIcon?.let {
+                            PlaybackAppIcon(it)
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        Text(
+                            text = recorderState.playbackLabel ?: "Input: ${recorderState.input.displayName}",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
                 Spacer(modifier = Modifier.height(24.dp))
 
@@ -481,6 +626,7 @@ fun RecordingScreen(onDone: () -> Unit) {
                     ) {
                                 ToggleButton(
                                     checked = isRecording && !isPaused,
+                                    enabled = isRecording || sourceControlsEnabled,
                                     colors = ToggleButtonDefaults.toggleButtonColors(
                                         containerColor = MaterialTheme.colorScheme.primaryContainer,
                                         checkedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh
@@ -488,6 +634,11 @@ fun RecordingScreen(onDone: () -> Unit) {
                                     onCheckedChange = {
                                         when {
                                             !isRecording -> {
+                                                if (internalAudio && singleApplication && selectedPackage == null) {
+                                                    showApplicationPicker = true
+                                                    return@ToggleButton
+                                                }
+                                                permissionsInFlight = true
                                                 val permState = ContextCompat.checkSelfPermission(
                                                     context,
                                                     Manifest.permission.RECORD_AUDIO
