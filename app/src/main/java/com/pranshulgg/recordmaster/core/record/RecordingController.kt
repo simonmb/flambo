@@ -1,15 +1,20 @@
 package com.pranshulgg.recordmaster.core.record
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.drawable.Drawable
 import android.media.AudioDeviceInfo
+import android.media.AudioFormat
+import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.pranshulgg.recordmaster.RecordMasterApp
+import com.pranshulgg.recordmaster.R
 import com.pranshulgg.recordmaster.core.audio.AudioChunkMerger
 import com.pranshulgg.recordmaster.core.audio.FinalAudioEncoder
 import com.pranshulgg.recordmaster.core.audio.PcmWavChunkWriter
@@ -37,6 +42,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
@@ -73,7 +79,9 @@ class RecordingController(
         val currentFile: File? = null,
         val quality: RecordingQuality = RecordingQuality.HIGH,
         val format: RecordingFormat = RecordingFormat.DEFAULT,
-        val input: MicrophoneInput = MicrophoneInput.DEFAULT
+        val input: MicrophoneInput = MicrophoneInput.DEFAULT,
+        val playbackLabel: String? = null,
+        val playbackIcon: Drawable? = null
     )
 
     private val _state = MutableStateFlow(RecorderState())
@@ -82,6 +90,12 @@ class RecordingController(
     private val _lastStartError = MutableStateFlow<String?>(null)
     /** Explanation for the most recent refused start, for screens/automation to show. */
     val lastStartError: StateFlow<String?> = _lastStartError.asStateFlow()
+
+    private val startMutex = Mutex()
+    private val _playbackStarting = MutableStateFlow(false)
+    val playbackStarting: StateFlow<Boolean> = _playbackStarting.asStateFlow()
+    @Volatile
+    private var activePlayback: PlaybackCaptureSession? = null
 
     private val capabilityProber = RecordingCapabilityProber(appContext)
     private val locationResolver = OneShotLocationResolver(appContext)
@@ -171,6 +185,7 @@ class RecordingController(
      * success, or a message suitable for a snackbar.
      */
     suspend fun switchMicrophone(input: MicrophoneInput): String? {
+        if (activePlayback != null) return appContext.getString(R.string.playback_source_locked)
         val current = _state.value
         if (!current.isRecording) return "No active recording to switch."
         if (!hasRecordAudioPermission()) return "Microphone permission is required."
@@ -220,6 +235,15 @@ class RecordingController(
      * probed once here; live settings changes cannot alter the active file.
      */
     suspend fun start(config: RecordingConfig, noiseReduction: Boolean = true): Boolean {
+        if (!startMutex.tryLock()) return false
+        return try {
+            startMicrophone(config, noiseReduction)
+        } finally {
+            startMutex.unlock()
+        }
+    }
+
+    private suspend fun startMicrophone(config: RecordingConfig, noiseReduction: Boolean): Boolean {
         if (_state.value.isRecording) return false
         if (!hasRecordAudioPermission()) return false
 
@@ -249,12 +273,75 @@ class RecordingController(
         return startWithPlan(plan, noiseReduction, input, device, location)
     }
 
+    internal fun requestPlayback(result: Intent, source: PlaybackSource) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || _state.value.isRecording ||
+            !startMutex.tryLock()
+        ) return
+        _lastStartError.value = null
+        _playbackStarting.value = true
+        val intent = Intent(appContext, RecordingService::class.java)
+            .setAction(RecordingService.ACTION_PLAYBACK)
+            .putExtra(RecordingService.EXTRA_PROJECTION, result)
+        if (source is PlaybackSource.Single) {
+            intent.putExtra(RecordingService.EXTRA_PACKAGE, source.packageName)
+        }
+        try {
+            ContextCompat.startForegroundService(appContext, intent)
+        } catch (_: RuntimeException) {
+            rejectPlaybackStart(appContext.getString(R.string.playback_start_error))
+        }
+    }
+
+    internal fun rejectPlaybackStart(message: String) {
+        _lastStartError.value = message
+        finishPlaybackStart()
+    }
+
+    private fun finishPlaybackStart() {
+        if (_playbackStarting.value) {
+            _playbackStarting.value = false
+            startMutex.unlock()
+        }
+    }
+
+    internal fun beginPlayback(session: PlaybackCaptureSession, onFailure: () -> Unit) {
+        activePlayback = session
+        scope.launch {
+            var started = false
+            try {
+                val app = appContext as RecordMasterApp
+                val config = app.prefs.recordingConfig()
+                val plan = RecordingPipelinePlanner.plan(config, capabilityProber.probe(), playback = true)
+                val location = if (plan.effectiveConfig.locationTaggingEnabled) locationResolver.current() else null
+                pendingTitle = withContext(Dispatchers.IO) { generateRecordingName(System.currentTimeMillis()) }
+                started = startWithPlan(plan, false, MicrophoneInput.DEFAULT, null, location, session)
+            } catch (e: Exception) {
+                Log.e(TAG, "Playback startup failed", e)
+                withContext(Dispatchers.IO) { failStart(appContext.getString(R.string.playback_start_error)) }
+            } finally {
+                if (!started) {
+                    if (activePlayback === session) activePlayback = null
+                    onFailure()
+                }
+                finishPlaybackStart()
+            }
+        }
+    }
+
+    internal fun interruptPlayback(session: PlaybackCaptureSession, message: String) {
+        session.invalid = true
+        if (activePlayback !== session) return
+        _lastStartError.value = message
+        if (_state.value.isRecording) stop()
+    }
+
     private suspend fun startWithPlan(
         plan: RecordingPipelinePlan,
         noiseReduction: Boolean,
         input: MicrophoneInput,
         device: AudioDeviceInfo?,
-        location: RecordingLocation?
+        location: RecordingLocation?,
+        playback: PlaybackCaptureSession? = null
     ): Boolean {
         if (!plan.canStart) {
             _lastStartError.value = plan.primaryError
@@ -283,18 +370,26 @@ class RecordingController(
             chunkSessionDir = File(repository.tempChunksDir(), "take_${System.currentTimeMillis()}")
                 .apply { mkdirs() }
 
-            if (!applyInputRoute(input, device)) {
+            if (playback == null && !applyInputRoute(input, device)) {
                 failStart("Couldn't route audio to ${input.displayName}.")
                 return@withContext false
             }
 
             if (!startNewChunk()) {
-                failStart("Couldn't open the audio input for this recording.")
+                failStart(
+                    if (playback == null) "Couldn't open the audio input for this recording."
+                    else _lastStartError.value ?: appContext.getString(R.string.playback_start_error)
+                )
                 return@withContext false
             }
             true
         }
         if (!prepared) return false
+        if (playback?.invalid == true) {
+            val message = _lastStartError.value ?: appContext.getString(R.string.playback_stopped)
+            withContext(Dispatchers.IO) { failStart(message) }
+            return false
+        }
 
         _state.value = RecorderState(
             isRecording = true,
@@ -305,10 +400,12 @@ class RecordingController(
             currentFile = currentChunkFile,
             quality = activeQuality,
             format = plan.effectiveConfig.format,
-            input = activeInput
+            input = activeInput,
+            playbackLabel = playback?.let { it.app?.label ?: appContext.getString(R.string.playback_all_apps) },
+            playbackIcon = playback?.app?.icon
         )
 
-        if (!startForegroundService()) {
+        if (playback == null && !startForegroundService()) {
             // Service start failed (e.g. FGS restricted). Tear down the already-started
             // capture on IO so we don't block main or leak the recorder.
             withContext(Dispatchers.IO) {
@@ -322,7 +419,7 @@ class RecordingController(
         Log.d(TAG, "Recording prepared: file=${currentChunkFile?.absolutePath} format=${plan.effectiveConfig.format} input=${input.displayName}")
         startSampling()
         startChunkRotation()
-        runCatching { onRecordingStarted?.invoke() }
+        if (playback == null) runCatching { onRecordingStarted?.invoke() }
         Log.d(TAG, "Recording started")
         return true
     }
@@ -402,8 +499,39 @@ class RecordingController(
         return true
     }
 
+    @SuppressLint("MissingPermission")
     private fun startPcmChunk(file: File, plan: RecordingPipelinePlan): Boolean {
         val writer = PcmWavChunkWriter()
+        val playback = activePlayback
+        val captureConfig = if (playback != null) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+            try {
+                check(playback.validateTarget())
+                playback.config()
+            } catch (e: IllegalArgumentException) {
+                _lastStartError.value = appContext.getString(R.string.playback_target_unavailable)
+                return false
+            } catch (e: IllegalStateException) {
+                return false
+            }
+        } else null
+        val sampleRate = plan.effectiveConfig.quality.sampleRate
+        val createPlaybackRecord: ((Int, Int) -> AudioRecord)? =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && captureConfig != null) {
+                { channelMask, bufferBytes ->
+                    val format = AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(channelMask)
+                        .build()
+                    AudioRecord.Builder()
+                        .setAudioFormat(format)
+                        .setBufferSizeInBytes(bufferBytes)
+                        .setAudioPlaybackCaptureConfig(captureConfig)
+                        .build()
+                }
+            } else null
+        if (playback != null && createPlaybackRecord == null) return false
         val source = if (activeNoiseReduction) {
             MediaRecorder.AudioSource.VOICE_RECOGNITION
         } else {
@@ -412,10 +540,12 @@ class RecordingController(
         val started = runCatching {
             writer.start(
                 file = file,
-                sampleRate = plan.effectiveConfig.quality.sampleRate,
+                sampleRate = sampleRate,
                 channels = plan.effectiveConfig.channels.channelCount,
                 audioSource = source,
-                preferredDevice = activeInputDevice
+                preferredDevice = activeInputDevice,
+                createRecord = createPlaybackRecord,
+                captureAllowed = { playback?.invalid != true }
             )
         }.onFailure { e ->
             Log.e(TAG, "PcmWavChunkWriter start failed", e)
@@ -495,9 +625,15 @@ class RecordingController(
      * Blocking: stops/starts MediaRecorder or AudioRecord and touches files.
      * Must not run on the main thread.
      */
+    @Synchronized
     private fun rotateChunkBlocking(): Boolean {
+        if (!_state.value.isRecording || _state.value.isPaused || activePlayback?.invalid == true) return false
         closeCurrentChunk()
         if (!startNewChunk()) {
+            activePlayback?.let { session ->
+                scope.launch { interruptPlayback(session, appContext.getString(R.string.playback_stopped)) }
+                return false
+            }
             // Never keep "recording" with no output file - that silently drops
             // audio. Surface it as a paused take the user can stop or resume.
             val current = _state.value
@@ -602,6 +738,7 @@ class RecordingController(
     }
 
     /** [reason] lets the UI explain *why* a take is paused (user vs. interruption). */
+    @Synchronized
     fun pause(reason: PauseReason = PauseReason.USER) {
         val current = _state.value
         if (!current.isRecording || current.isPaused) return
@@ -618,13 +755,17 @@ class RecordingController(
         prepareReview()
     }
 
+    @Synchronized
     fun resume() {
         val current = _state.value
         if (!current.isRecording || !current.isPaused) return
 
         reviewJob?.cancel()
         (appContext as? RecordMasterApp)?.review?.stop()
-        if (!startNewChunk()) return
+        if (!startNewChunk()) {
+            activePlayback?.let { interruptPlayback(it, appContext.getString(R.string.playback_stopped)) }
+            return
+        }
 
         _state.value = current.copy(
             isPaused = false,
@@ -671,6 +812,7 @@ class RecordingController(
         }
     }
 
+    @Synchronized
     fun stop(
         onSaved: ((Recording) -> Unit)? = null,
         onError: ((String) -> Unit)? = null
@@ -709,6 +851,7 @@ class RecordingController(
         activeInput = MicrophoneInput.DEFAULT
         activeInputDevice = null
         activeLocation = null
+        activePlayback = null
         bluetoothRoute.release()
         stopForegroundService()
 
@@ -794,7 +937,9 @@ class RecordingController(
         }
     }
 
+    @Synchronized
     fun cancel() {
+        if (_playbackStarting.value && !_state.value.isRecording) return
         amplitudeJob?.cancel()
         reviewJob?.cancel()
         chunkRotationJob?.cancel()
@@ -814,6 +959,7 @@ class RecordingController(
         activeInput = MicrophoneInput.DEFAULT
         activeInputDevice = null
         activeLocation = null
+        activePlayback = null
         bluetoothRoute.release()
         _lastStartError.value = null
         _state.value = RecorderState()
@@ -828,6 +974,11 @@ class RecordingController(
             var ticks = 0
             val samples = mutableListOf<Float>()
             while (_state.value.isRecording && !_state.value.isPaused) {
+                val playback = activePlayback
+                if (playback != null && synchronized(this@RecordingController) { wavWriter?.isActive == false }) {
+                    interruptPlayback(playback, appContext.getString(R.string.playback_stopped))
+                    break
+                }
                 val raw = if (activePlan?.captureStrategy == RecordingCaptureStrategy.PCM_WAV) {
                     wavWriter?.peekAmplitude() ?: 0
                 } else {

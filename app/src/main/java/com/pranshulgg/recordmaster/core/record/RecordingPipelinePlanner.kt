@@ -2,6 +2,7 @@ package com.pranshulgg.recordmaster.core.record
 
 import com.pranshulgg.recordmaster.core.domain.RecordingConfig
 import com.pranshulgg.recordmaster.core.domain.RecordingFormat
+import com.pranshulgg.recordmaster.core.domain.MicrophoneInput
 
 /** `MediaRecorder.setPreferredDevice` is only available from Android 9. */
 private const val MEDIA_RECORDER_INPUT_SELECTION_MIN_SDK = 28
@@ -57,14 +58,26 @@ object RecordingPipelinePlanner {
 
     fun plan(
         config: RecordingConfig,
-        snapshot: RecordingCapabilitySnapshot
+        snapshot: RecordingCapabilitySnapshot,
+        playback: Boolean = false
     ): RecordingPipelinePlan {
-        val validation = RecordingCapabilities.validate(config, snapshot)
+        val validation = if (playback) {
+            RecordingCapabilities.validate(
+                config.copy(input = MicrophoneInput.DEFAULT),
+                snapshot.copy(defaultMaxInputChannels = 2, inputEnumerationAvailable = true)
+            )
+        } else {
+            RecordingCapabilities.validate(config, snapshot)
+        }
         val effective = validation.effectiveConfig
         val issues = validation.issues.toMutableList()
 
         val (capture, merge, finalEncoding) = when (effective.format) {
-            RecordingFormat.M4A_AAC -> Triple(
+            RecordingFormat.M4A_AAC -> if (playback) Triple(
+                RecordingCaptureStrategy.PCM_WAV,
+                RecordingMergeStrategy.WAV_PCM_CONCAT,
+                FinalAudioEncoding.AAC
+            ) else Triple(
                 RecordingCaptureStrategy.MEDIA_RECORDER_AAC,
                 RecordingMergeStrategy.MPEG4_STREAM_COPY,
                 FinalAudioEncoding.NONE
@@ -97,8 +110,12 @@ object RecordingPipelinePlanner {
 
         if (capture == RecordingCaptureStrategy.PCM_WAV && !snapshot.pcmCaptureAvailable) {
             issues += error(
-                "${effective.format.label} needs PCM microphone capture, which is not available on this device."
+                "${effective.format.label} needs PCM capture, which is not available on this device."
             )
+        }
+
+        if (playback && snapshot.sdkInt < 29) {
+            issues += error("Internal audio recording requires Android 10 or later.")
         }
 
         if (!effective.input.isDefault &&

@@ -5,18 +5,26 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.util.Log
+import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
 import com.pranshulgg.recordmaster.MainActivity
 import com.pranshulgg.recordmaster.R
 import com.pranshulgg.recordmaster.utils.formatMillis
@@ -42,6 +50,9 @@ class RecordingService : Service() {
         const val ACTION_PAUSE = "com.pranshulgg.recordmaster.action.PAUSE"
         const val ACTION_RESUME = "com.pranshulgg.recordmaster.action.RESUME"
         const val ACTION_STOP = "com.pranshulgg.recordmaster.action.STOP"
+        internal const val ACTION_PLAYBACK = "com.pranshulgg.recordmaster.action.PLAYBACK"
+        internal const val EXTRA_PROJECTION = "projection"
+        internal const val EXTRA_PACKAGE = "package"
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -53,6 +64,9 @@ class RecordingService : Service() {
     private val audioFocusHandler = Handler(Looper.getMainLooper())
     private var focusRequest: AudioFocusRequest? = null
     private var audioFocusHeld = false
+    private var playback: PlaybackCaptureSession? = null
+    private var packageWatcher: BroadcastReceiver? = null
+    private var projectionCallback: MediaProjection.Callback? = null
 
     /**
      * Audio focus is the interruption signal — no intrusive phone-state
@@ -80,20 +94,23 @@ class RecordingService : Service() {
     override fun onCreate() {
         super.onCreate()
         createChannel()
-        requestAudioFocus()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            ACTION_PLAYBACK -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && intent != null) startPlayback(intent)
+                return START_NOT_STICKY
+            }
             ACTION_PAUSE -> {
                 RecordingController.instance?.pause()
                 refreshNow()
-                return START_STICKY
+                return if (playback == null) START_STICKY else START_NOT_STICKY
             }
             ACTION_RESUME -> {
                 RecordingController.instance?.resume()
                 refreshNow()
-                return START_STICKY
+                return if (playback == null) START_STICKY else START_NOT_STICKY
             }
             ACTION_STOP -> {
                 RecordingController.instance?.stop()
@@ -106,11 +123,15 @@ class RecordingService : Service() {
             ?: RecordingController.RecorderState(isRecording = true)
         val notification = buildNotification(initialState)
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     NOTIF_ID,
                     notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    } else {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_NONE
+                    }
                 )
             } else {
                 startForeground(NOTIF_ID, notification)
@@ -119,13 +140,78 @@ class RecordingService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        requestAudioFocus()
         startTicker()
         return START_STICKY
+    }
+
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun startPlayback(intent: Intent) {
+        val controller = RecordingController.instance ?: run {
+            stopSelf()
+            return
+        }
+        if (!controller.playbackStarting.value || playback != null) return
+        val selected = intent.getStringExtra(EXTRA_PACKAGE)
+        val source = if (intent.hasExtra(EXTRA_PACKAGE)) PlaybackSource.Single(selected.orEmpty())
+            else PlaybackSource.All
+        var acquired: MediaProjection? = null
+        try {
+            val data = checkNotNull(IntentCompat.getParcelableExtra(intent, EXTRA_PROJECTION, Intent::class.java))
+            val starting = RecordingController.RecorderState(
+                playbackLabel = getString(R.string.playback_starting)
+            )
+            startForeground(
+                NOTIF_ID, buildNotification(starting), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            )
+            val manager = getSystemService(MediaProjectionManager::class.java)
+            val projection = checkNotNull(manager.getMediaProjection(Activity.RESULT_OK, data))
+            acquired = projection
+            val session = PlaybackCaptureSession(projection, source, PlaybackApps(this))
+            playback = session
+            val callback = object : MediaProjection.Callback() {
+                override fun onStop() {
+                    controller.interruptPlayback(session, getString(R.string.playback_projection_revoked))
+                }
+            }
+            projection.registerCallback(callback, audioFocusHandler)
+            projectionCallback = callback
+            if (source is PlaybackSource.Single) {
+                val receiver = object : BroadcastReceiver() {
+                    override fun onReceive(context: Context, intent: Intent) {
+                        if (intent.data?.schemeSpecificPart == source.packageName) {
+                            controller.interruptPlayback(session, getString(R.string.playback_target_changed))
+                        }
+                    }
+                }
+                val filter = IntentFilter().apply {
+                    addAction(Intent.ACTION_PACKAGE_REMOVED)
+                    addAction(Intent.ACTION_PACKAGE_REPLACED)
+                    addAction(Intent.ACTION_PACKAGE_ADDED)
+                    addDataScheme("package")
+                }
+                ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+                packageWatcher = receiver
+            }
+            controller.beginPlayback(session, ::stopSelf)
+            startTicker()
+        } catch (e: RuntimeException) {
+            Log.e("RecordingService", "Could not start playback projection", e)
+            if (playback == null) acquired?.stop()
+            controller.rejectPlaybackStart(getString(R.string.playback_start_error))
+            stopSelf()
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        packageWatcher?.let { unregisterReceiver(it) }
+        playback?.let { session ->
+            projectionCallback?.let { session.projection.unregisterCallback(it) }
+            RecordingController.instance?.interruptPlayback(session, getString(R.string.playback_stopped))
+            session.projection.stop()
+        }
         abandonAudioFocus()
         ticker?.cancel()
         scope.cancel()
@@ -188,7 +274,12 @@ class RecordingService : Service() {
         ticker?.cancel()
         ticker = scope.launch {
             while (isActive) {
-                val state = RecordingController.instance?.state?.value
+                val controller = RecordingController.instance
+                val state = controller?.state?.value
+                if (controller?.playbackStarting?.value == true) {
+                    delay(250)
+                    continue
+                }
                 if (state == null || !state.isRecording) {
                     stopSelf()
                     break
@@ -245,7 +336,7 @@ class RecordingService : Service() {
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(title)
             .setContentText(
-                getString(
+                state.playbackLabel ?: getString(
                     if (interrupted) R.string.recording_paused_interruption
                     else R.string.recording_notification_text
                 )
@@ -255,6 +346,7 @@ class RecordingService : Service() {
             .setOnlyAlertOnce(true)
             .setContentIntent(pending)
 
+        if (!state.isRecording) return builder.build()
         if (isPaused) {
             builder.addAction(
                 android.R.drawable.ic_media_play,
