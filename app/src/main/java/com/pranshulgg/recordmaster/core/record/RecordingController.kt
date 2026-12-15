@@ -1014,17 +1014,17 @@ class RecordingController(
                     ((db + 60) / 60.0).coerceIn(0.0, 1.0).toFloat()
                 }
 
-                val jitter = if (normalized < 0.05f) {
+                val amplitude = if (playback == null && normalized < 0.05f) {
                     0.02f + (Math.random().toFloat() * 0.03f)
                 } else {
                     normalized
                 }
-                samples += jitter
+                samples += amplitude
                 if (samples.size > 180) samples.removeAt(0)
 
                 val elapsed = totalRecordedMs + (System.currentTimeMillis() - chunkStartMs)
                 _state.value = _state.value.copy(
-                    amplitude = jitter,
+                    amplitude = amplitude,
                     peaks = samples.toList(),
                     elapsedMs = elapsed.coerceAtLeast(0L)
                 )
