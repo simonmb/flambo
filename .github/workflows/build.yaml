@@ -1,14 +1,13 @@
-name: Flambo 2.0 CI
+name: Flambo Android CI
 
 on:
   push:
-    branches: ["2.0"]
+    branches: ["2.0", "feature/single-app-audio-isolation"]
   pull_request:
-    branches: ["2.0"]
   workflow_dispatch:
 
 concurrency:
-  group: flambo-2.0-${{ github.ref }}
+  group: flambo-android-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -42,7 +41,7 @@ jobs:
       - name: Install Android SDK packages
         run: |
           SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-          SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f | head -n1)
+          SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f -print -quit)
           echo "sdkmanager=$SDKMANAGER"
           if [[ -z "$SDKMANAGER" ]]; then echo "No sdkmanager found!"; exit 1; fi
           yes | "$SDKMANAGER" --licenses > /dev/null || true
@@ -86,32 +85,32 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x ./gradlew
 
-      - name: Build signed release
-        run: ./gradlew :app:assembleRelease --stacktrace --console=plain
+      - name: Run unit tests, Android lint and build the signed APK
+        run: ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleRelease --continue --stacktrace --console=plain
 
-      - name: Generate checksums
+      - name: Verify the universal APK and generate a checksum
         run: |
-          for apk in app/build/outputs/apk/release/*.apk; do
-            sha256sum "$apk" > "$apk.sha256"
-            cat "$apk.sha256"
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          APK=app/build/outputs/apk/release/app-release.apk
+          "$SDK_ROOT/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$APK"
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            unzip -Z -1 "$APK" | grep -Fx "lib/$abi/libwhisper-jni.so"
           done
+          mkdir -p build/ci-artifact
+          cp "$APK" build/ci-artifact/Flambo-universal.apk
+          cd build/ci-artifact
+          sha256sum Flambo-universal.apk | tee Flambo-universal.apk.sha256
 
-      - name: Upload release APK
-        if: always()
+      - name: Upload verified universal APK
         uses: actions/upload-artifact@v7
         with:
-          name: Flambo-2.0-dev${{ github.run_number }}
+          name: Flambo-universal-${{ github.run_number }}
           path: |
-            app/build/outputs/apk/release/*.apk
-            app/build/outputs/apk/release/*.sha256
+            build/ci-artifact/Flambo-universal.apk
+            build/ci-artifact/Flambo-universal.apk.sha256
           retention-days: 14
-          if-no-files-found: warn
-
-      - name: Unit tests
-        run: ./gradlew :app:testDebugUnitTest --stacktrace --console=plain
-
-      - name: Lint
-        run: ./gradlew :app:lintDebug --stacktrace --console=plain
+          if-no-files-found: error
 
       - name: Upload unit test results
         if: always()
