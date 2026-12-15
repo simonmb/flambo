@@ -105,6 +105,9 @@ fun RecordingScreen(onDone: () -> Unit) {
     val isRecording = recorderState.isRecording
     val playbackStarting by controller.playbackStarting.collectAsState()
     val recordingError by controller.lastStartError.collectAsState()
+    val projectionDeniedMessage = stringResource(R.string.playback_projection_denied)
+    val playbackStartError = stringResource(R.string.playback_start_error)
+    val playbackPermissionRequired = stringResource(R.string.playback_permission_required)
     val isPaused = recorderState.isPaused
     val pausedDueToInterruption =
         isPaused && recorderState.pauseReason == PauseReason.INTERRUPTION
@@ -157,7 +160,7 @@ fun RecordingScreen(onDone: () -> Unit) {
                 else PlaybackSource.All
             controller.requestPlayback(data, source)
         } else {
-            coroutineScope.launch { showSnack(context.getString(R.string.playback_projection_denied)) }
+            coroutineScope.launch { showSnack(projectionDeniedMessage) }
         }
     }
 
@@ -174,7 +177,7 @@ fun RecordingScreen(onDone: () -> Unit) {
                 projectionPermission.launch(consent)
             } catch (_: RuntimeException) {
                 permissionsInFlight = false
-                coroutineScope.launch { showSnack(context.getString(R.string.playback_start_error)) }
+                coroutineScope.launch { showSnack(playbackStartError) }
             }
             return
         }
@@ -259,7 +262,7 @@ fun RecordingScreen(onDone: () -> Unit) {
                 permissionsInFlight = false
                 coroutineScope.launch {
                     showSnack(
-                        if (internalAudio) context.getString(R.string.playback_permission_required)
+                        if (internalAudio) playbackPermissionRequired
                         else "Mic permission is required to record"
                     )
                 }
@@ -365,7 +368,7 @@ fun RecordingScreen(onDone: () -> Unit) {
                         }
                     }
 
-                    IconButton(shapes = IconButtonDefaults.shapes(), onClick = {
+                    IconButton(shapes = IconButtonDefaults.shapes(), enabled = isRecording || sourceControlsEnabled, onClick = {
                         showConfirmDeleteDialog = true
                     }) {
                         Symbol(R.drawable.delete_forever_24px, desc = "Delete recording")
