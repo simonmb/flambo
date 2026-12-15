@@ -1149,6 +1149,15 @@ private fun Waveform(amplitudes: List<Float>) {
         val gap = (barWidth * 0.2f).coerceAtMost(6f)
         val actualBar = barWidth - gap
 
+        if (count > 1) {
+            drawLine(
+                color = colorBar.copy(alpha = 0.3f),
+                start = Offset(0f, h / 2f),
+                end = Offset(w, h / 2f),
+                strokeWidth = 1.dp.toPx()
+            )
+        }
+
         for (i in 0 until count) {
             val amp = display.getOrNull(i) ?: 0f
             // Peaks are already normalized to 0..1, so no extra gain is needed.

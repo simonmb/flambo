@@ -1,11 +1,7 @@
 package com.pranshulgg.recordmaster.screens
 
 import android.content.Intent
-import android.media.MediaCodec
-import android.media.MediaExtractor
-import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
-import android.media.audiofx.Visualizer
 import android.net.Uri
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
@@ -15,7 +11,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -44,7 +39,9 @@ import androidx.core.content.FileProvider
 import androidx.navigation.NavController
 import com.pranshulgg.recordmaster.R
 import com.pranshulgg.recordmaster.RecordMasterApp
+import com.pranshulgg.recordmaster.core.data.AudioFileStore
 import com.pranshulgg.recordmaster.core.data.Bookmark
+import com.pranshulgg.recordmaster.core.editor.PlaybackWaveform
 import com.pranshulgg.recordmaster.core.playback.PlaybackController
 import com.pranshulgg.recordmaster.ui.components.DropdownMenu
 import com.pranshulgg.recordmaster.ui.components.Symbol
@@ -54,7 +51,6 @@ import com.pranshulgg.recordmaster.ui.expressive.standardSpring
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -63,10 +59,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
-import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.roundToInt
-import kotlin.math.sqrt
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -117,31 +110,19 @@ fun PlayRecordingScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
 
-    val requestedBarCount = 140
-    val maxVisibleBars = 120
-
-    val staticAmpsState = remember { mutableStateOf<FloatArray?>(null) }
-    var isComputing by remember { mutableStateOf(false) }
-    // Restart only when real stored peaks arrive. A Room row with blank peaks
-    // (the normal initial emission) must not cancel an in-flight computation.
-    val storedPeaksKey = recording?.amplitudePeaks?.takeIf { it.isNotBlank() }
+    val requestedBarCount = 120
+    val staticAmpsState = remember(filePath) { mutableStateOf<FloatArray?>(null) }
+    var isComputing by remember(filePath) { mutableStateOf(true) }
 
     LaunchedEffect(filePath) {
         app.syncStorage()
     }
 
-    LaunchedEffect(filePath, storedPeaksKey) {
-        val stored = recording?.peakList.orEmpty()
-        if (stored.isNotEmpty()) {
-            staticAmpsState.value = stored.toFloatArray()
-            return@LaunchedEffect
-        }
+    LaunchedEffect(filePath) {
         isComputing = true
         try {
-            val amps = withContext(Dispatchers.IO) {
-                computePeaksFromAudioFile(file.absolutePath, requestedBarCount)
-            }
-            staticAmpsState.value = amps
+            val local = AudioFileStore.ensureLocalFile(app, filePath) ?: return@LaunchedEffect
+            staticAmpsState.value = PlaybackWaveform.read(local, requestedBarCount)
         } catch (e: CancellationException) {
             // The screen left composition or the effect key changed. This is
             // not a waveform failure and must not surface a snackbar.
@@ -286,8 +267,6 @@ fun PlayRecordingScreen(
             verticalArrangement = Arrangement.Center
         ) {
 
-            val displayBarCount = min(staticAmpsState.value?.size ?: requestedBarCount, maxVisibleBars)
-
             var uiProgress by remember { mutableStateOf(0f) }
             var isUserSeeking by remember { mutableStateOf(false) }
 
@@ -301,7 +280,6 @@ fun PlayRecordingScreen(
                     contentAlignment = Alignment.Center
                 ) {
                 WaveformBars(
-                    audioSessionId = 0,
                     progress = if (!isUserSeeking && duration > 0) currentPos / duration.toFloat() else uiProgress,
                     onSeek = { frac ->
                         if (duration > 0) {
@@ -312,11 +290,10 @@ fun PlayRecordingScreen(
                         uiProgress = frac.coerceIn(0f, 1f)
                     },
                     modifier = Modifier.fillMaxWidth(),
-                    barCount = displayBarCount,
+                    barCount = requestedBarCount,
                     staticAmps = staticAmpsState.value,
                     barWidth = 8.dp,
-                    barSpacing = 5.dp,
-                    isUserSeeking = isUserSeeking
+                    barSpacing = 5.dp
                 )
 
                 if (isComputing) {
@@ -653,399 +630,92 @@ private fun formatMs(ms: Int): String {
     return String.format("%02d:%02d", minutes, seconds)
 }
 
-suspend fun computePeaksFromAudioFile(path: String, barCount: Int): FloatArray = withContext(Dispatchers.IO) {
-    val extractor = MediaExtractor()
-    extractor.setDataSource(path)
-    var audioTrackIndex = -1
-    var format: MediaFormat? = null
-    for (i in 0 until extractor.trackCount) {
-        val f = extractor.getTrackFormat(i)
-        val mime = f.getString(MediaFormat.KEY_MIME) ?: ""
-        if (mime.startsWith("audio/")) {
-            audioTrackIndex = i
-            format = f
-            break
-        }
-    }
-    if (audioTrackIndex < 0 || format == null) {
-        extractor.release()
-        throw IllegalArgumentException("No audio track found")
-    }
-
-    extractor.selectTrack(audioTrackIndex)
-    val mime = format.getString(MediaFormat.KEY_MIME)!!
-
-    val decoder = MediaCodec.createDecoderByType(mime)
-    decoder.configure(format, null, null, 0)
-    decoder.start()
-
-    val sampleList = ArrayList<Float>()
-
-    val inputBufs = decoder.inputBuffers
-    val outputBufs = decoder.outputBuffers
-    val info = MediaCodec.BufferInfo()
-
-    var sawInputEOS = false
-    var sawOutputEOS = false
-
-    while (!sawOutputEOS) {
-        if (!sawInputEOS) {
-            val inIndex = decoder.dequeueInputBuffer(10_000)
-            if (inIndex >= 0) {
-                val inputBuf = inputBufs[inIndex]
-                val sampleSize = extractor.readSampleData(inputBuf, 0)
-                if (sampleSize < 0) {
-                    decoder.queueInputBuffer(inIndex, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                    sawInputEOS = true
-                } else {
-                    val presentationTimeUs = extractor.sampleTime
-                    decoder.queueInputBuffer(inIndex, 0, sampleSize, presentationTimeUs, 0)
-                    extractor.advance()
-                }
-            }
-        }
-
-        val outIndex = decoder.dequeueOutputBuffer(info, 10_000)
-        when {
-            outIndex >= 0 -> {
-                val outBuf = outputBufs[outIndex]
-                val chunk = ByteArray(info.size)
-                outBuf.get(chunk)
-                outBuf.clear()
-                var i = 0
-                while (i + 1 < chunk.size) {
-                    val low = chunk[i].toInt() and 0xFF
-                    val high = chunk[i + 1].toInt()
-                    val sample = (high shl 8) or low
-                    val signed = if (sample >= 32768) sample - 65536 else sample
-                    val normalized = signed.toFloat() / Short.MAX_VALUE.toFloat()
-                    sampleList.add(normalized)
-                    i += 2
-                }
-
-                decoder.releaseOutputBuffer(outIndex, false)
-
-                if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                    sawOutputEOS = true
-                }
-            }
-            outIndex == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED -> {
-            }
-            outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-            }
-        }
-    }
-
-    decoder.stop()
-    decoder.release()
-    extractor.release()
-
-    if (sampleList.isEmpty()) {
-        return@withContext FloatArray(barCount) { 0.02f + (it % 7) * 0.0045f }
-    }
-
-    val totalSamples = sampleList.size
-    val samplesPerBar = max(1, totalSamples / barCount)
-    val peaks = FloatArray(barCount)
-    var sampleIndex = 0
-    for (b in 0 until barCount) {
-        var sumSq = 0.0
-        var count = 0
-        var i = 0
-        while (i < samplesPerBar && sampleIndex < totalSamples) {
-            val s = sampleList[sampleIndex]
-            sumSq += (s * s)
-            count++
-            sampleIndex++
-            i++
-        }
-        if (count > 0) {
-            val rms = sqrt(sumSq / count)
-            peaks[b] = rms.toFloat()
-        } else {
-            peaks[b] = 0f
-        }
-    }
-
-    val maxVal = peaks.maxOrNull()?.coerceAtLeast(1e-6f) ?: 1f
-    for (i in peaks.indices) peaks[i] = (peaks[i] / maxVal).coerceIn(0f, 1f)
-
-    return@withContext peaks
-}
 @Composable
 private fun WaveformBars(
-    audioSessionId: Int,
     progress: Float,
     onSeek: (Float) -> Unit,
     modifier: Modifier = Modifier,
-    barCount: Int = 40,
-    staticAmps: FloatArray? = null,
-    barWidth: Dp = 8.dp,
-    barSpacing: Dp = 4.dp,
-    isUserSeeking: Boolean = false
+    barCount: Int,
+    staticAmps: FloatArray?,
+    barWidth: Dp,
+    barSpacing: Dp
 ) {
-    val waveformRaw = remember { mutableStateOf<ByteArray?>(null) }
-    val reducedMotion = LocalReducedMotion.current
-
-    DisposableEffect(audioSessionId, staticAmps) {
-        var visualizer: Visualizer? = null
-        if (staticAmps == null && audioSessionId > 0) {
-            try {
-                visualizer = Visualizer(audioSessionId).apply {
-                    try {
-                        val range = Visualizer.getCaptureSizeRange()
-                        setCaptureSize(range[1])
-                    } catch (_: Exception) {}
-                    var lastCaptureNs = 0L
-                    setDataCaptureListener(object : Visualizer.OnDataCaptureListener {
-                        override fun onWaveFormDataCapture(v: Visualizer?, waveform: ByteArray?, samplingRate: Int) {
-                            if (waveform == null) return
-                            val now = System.nanoTime()
-                            val elapsedNs = now - lastCaptureNs
-                            if (elapsedNs < 28_000_000L) return
-                            lastCaptureNs = now
-                            waveformRaw.value = waveform.copyOf()
-                        }
-                        override fun onFftDataCapture(v: Visualizer?, fft: ByteArray?, samplingRate: Int) {}
-                    }, Visualizer.getMaxCaptureRate() / 4, true, false)
-                    enabled = true
-                }
-            } catch (e: Exception) {
-                visualizer?.release()
-                visualizer = null
-                waveformRaw.value = null
-            }
-        }
-
-        onDispose {
-            try { visualizer?.enabled = false } catch (_: Exception) {}
-            try { visualizer?.release() } catch (_: Exception) {}
-            waveformRaw.value = null
-        }
-    }
-
-    val targetAmps = remember { mutableStateListOf<Float>().apply { repeat(barCount) { add(0f) } } }
-    val displayAmps = remember { mutableStateListOf<Float>().apply { repeat(barCount) { add(0f) } } }
-
-    LaunchedEffect(staticAmps, barCount) {
-        if (staticAmps != null && staticAmps.isNotEmpty()) {
-            if (staticAmps.size == barCount) {
-                for (i in 0 until barCount) targetAmps[i] = staticAmps[i].coerceIn(0f, 1f)
-            } else {
-                for (i in 0 until barCount) {
-                    val start = (i * staticAmps.size) / barCount
-                    val end = ((i + 1) * staticAmps.size) / barCount
-                    var sum = 0f; var c = 0
-                    for (j in start until end.coerceAtLeast(start + 1).coerceAtMost(staticAmps.size)) {
-                        sum += staticAmps[j]; c++
-                    }
-                    targetAmps[i] = if (c > 0) (sum / c) else 0f
-                }
-            }
-        }
-    }
-
-    val waveformHistory = remember { ArrayDeque<FloatArray>() }
-    LaunchedEffect(waveformRaw.value) {
-        val raw = waveformRaw.value
-        if (raw == null || raw.isEmpty()) {
-            for (i in 0 until barCount) targetAmps[i] = (0.02f + (i % 7) * 0.0045f)
-            return@LaunchedEffect
-        }
-
-        val samples = raw.size
-        val blockSize = max(1, samples / barCount)
-        val curTargets = FloatArray(barCount)
-
-        var idx = 0
-        for (b in 0 until barCount) {
-            var sumSq = 0f
-            var count = 0
-            var j = 0
-            while (j < blockSize && idx < samples) {
-                val v = (raw[idx].toInt() and 0xFF) - 128
-                sumSq += (v * v).toFloat()
-                count++
-                idx++
-                j++
-            }
-            val rms = if (count > 0) kotlin.math.sqrt((sumSq / count).toDouble()).toFloat() / 128f else 0f
-            val amp = kotlin.math.log10(1f + 9f * rms).coerceIn(0f, 1f)
-            curTargets[b] = amp
-        }
-
-        waveformHistory.addLast(curTargets)
-        if (waveformHistory.size > 8) waveformHistory.removeFirst()
-
-        val averaged = FloatArray(barCount) { 0f }
-        waveformHistory.forEach { arr ->
-            for (i in 0 until barCount) averaged[i] += arr[i]
-        }
-        val inv = 1f / waveformHistory.size
-        for (i in 0 until barCount) targetAmps[i] = (averaged[i] * inv).coerceIn(0f, 1f)
-
-        if (barCount >= 3) {
-            val tmp = FloatArray(barCount) { 0f }
-            for (i in 0 until barCount) {
-                val prev = if (i - 1 >= 0) targetAmps[i - 1] else targetAmps[i]
-                val next = if (i + 1 < barCount) targetAmps[i + 1] else targetAmps[i]
-                tmp[i] = (prev + targetAmps[i] + next) / 3f
-            }
-            for (i in 0 until barCount) targetAmps[i] = tmp[i]
-        }
-    }
-
-    LaunchedEffect(barCount, reducedMotion) {
-        if (reducedMotion) {
-            // Follow the target amplitudes directly instead of easing toward them.
-            snapshotFlow { targetAmps.toList() }.collect { values ->
-                for (i in 0 until barCount) {
-                    displayAmps[i] = values.getOrElse(i) { 0f }
-                }
-            }
-            return@LaunchedEffect
-        }
-
-        val attack = 0.60f
-        val decay = 0.12f
-        val frameDelay = 33L
-
-        while (true) {
-            for (i in 0 until barCount) {
-                val cur = displayAmps.getOrNull(i) ?: 0f
-                val tgt = targetAmps.getOrNull(i) ?: 0f
-                val coeff = if (tgt > cur) attack else decay
-                val next = cur + (tgt - cur) * coeff
-                displayAmps[i] = if (next < 0.0005f) 0f else next
-            }
-            delay(frameDelay)
-        }
-    }
-
-    val scrollState = rememberScrollState()
-    val coroutineScope = rememberCoroutineScope()
+    val scroll = rememberScrollState()
+    val scope = rememberCoroutineScope()
     val density = LocalDensity.current
-    val color = MaterialTheme.colorScheme
-
-    var viewportWidthPx by remember { mutableStateOf(0) }
+    val colors = MaterialTheme.colorScheme
+    val seek by rememberUpdatedState(onSeek)
+    var viewportWidth by remember { mutableIntStateOf(0) }
+    var dragging by remember { mutableStateOf(false) }
+    val maxPeak = remember(staticAmps) { staticAmps?.maxOrNull()?.takeIf { it > 0f } ?: 1f }
 
     val barWidthPx = with(density) { barWidth.toPx() }
     val spacingPx = with(density) { barSpacing.toPx() }
-    val totalWidthPx = max(1f, (barWidthPx + spacingPx) * barCount - spacingPx)
+    val slotWidth = barWidthPx + spacingPx
+    val trackWidth = slotWidth * barCount
+    val startPadding = viewportWidth / 2f
 
-
-    val padStartPx = viewportWidthPx / 2f
-    val paddedTotalWidthPx = totalWidthPx + viewportWidthPx
-
-    val waveformPointerModifier = Modifier
-        .pointerInput(Unit) {
-            detectTapGestures { tap ->
-                val contentX = (scrollState.value + tap.x - padStartPx).coerceIn(0f, totalWidthPx)
-                val frac = (contentX / totalWidthPx).coerceIn(0f, 1f)
-                onSeek(frac)
-                if (viewportWidthPx > 0) {
-                    val targetScroll = (frac * totalWidthPx).coerceIn(0f, totalWidthPx)
-                    coroutineScope.launch {
-                        if (reducedMotion) {
-                            scrollState.scrollTo(targetScroll.roundToInt())
-                        } else {
-                            scrollState.animateScrollTo(targetScroll.roundToInt())
-                        }
-                    }
-                }
-            }
+    LaunchedEffect(progress, trackWidth, viewportWidth, dragging) {
+        if (viewportWidth > 0 && !dragging) {
+            scroll.scrollTo((progress.coerceIn(0f, 1f) * trackWidth).roundToInt())
         }
-        .pointerInput(Unit) {
-            detectDragGestures(
-                onDrag = { change, dragAmount ->
-                    change.consume()
-                    coroutineScope.launch {
-                        try {
-                            scrollState.scrollBy(-dragAmount.x)
-                        } catch (_: Exception) {}
-                        val centerContentX =
-                            (scrollState.value + (viewportWidthPx / 2f) - padStartPx).coerceIn(0f, totalWidthPx)
-                        val frac = (centerContentX / totalWidthPx).coerceIn(0f, 1f)
-                        onSeek(frac)
-                    }
-                },
-                onDragEnd = {
-                    val centerContentX =
-                        (scrollState.value + (viewportWidthPx / 2f) - padStartPx).coerceIn(0f, totalWidthPx)
-                    val frac = (centerContentX / totalWidthPx).coerceIn(0f, 1f)
-                    onSeek(frac)
-                }
-            )
-        }
+    }
 
     Box(
         modifier = modifier
             .fillMaxHeight(0.7f)
             .padding(vertical = 8.dp, horizontal = 6.dp)
-            .onSizeChanged { viewportWidthPx = it.width }
-            .horizontalScroll(scrollState),
-        contentAlignment = Alignment.CenterStart
-    ) {
-        LaunchedEffect(progress, totalWidthPx, viewportWidthPx, isUserSeeking) {
-            if (viewportWidthPx <= 0) return@LaunchedEffect
-            if (isUserSeeking) return@LaunchedEffect
-            val clamped = progress.coerceIn(0f, 1f)
-            val targetScroll = (clamped * totalWidthPx).coerceIn(0f, totalWidthPx)
-            if (!scrollState.isScrollInProgress) {
-                try {
-                    if (reducedMotion) {
-                        scrollState.scrollTo(targetScroll.roundToInt())
-                    } else {
-                        scrollState.animateScrollTo(targetScroll.roundToInt())
-                    }
-                } catch (_: Exception) {}
+            .onSizeChanged { viewportWidth = it.width }
+            .pointerInput(trackWidth, viewportWidth) {
+                detectTapGestures { tap ->
+                    seek(((scroll.value + tap.x - startPadding) / trackWidth).coerceIn(0f, 1f))
+                }
             }
-        }
-
+            .pointerInput(trackWidth) {
+                var dragPosition = 0f
+                detectDragGestures(
+                    onDragStart = {
+                        dragging = true
+                        dragPosition = scroll.value.toFloat()
+                    },
+                    onDragEnd = { dragging = false },
+                    onDragCancel = { dragging = false },
+                    onDrag = { change, amount ->
+                        change.consume()
+                        dragPosition = (dragPosition - amount.x).coerceIn(0f, trackWidth)
+                        val position = dragPosition.roundToInt()
+                        scope.launch { scroll.scrollTo(position) }
+                        seek(dragPosition / trackWidth)
+                    }
+                )
+            }
+            .horizontalScroll(scroll, enabled = false)
+    ) {
         Canvas(
             modifier = Modifier
-                .width(with(density) { (paddedTotalWidthPx / density.density).dp })
+                .width(with(density) { (trackWidth + viewportWidth).toDp() })
                 .fillMaxHeight()
-                .then(waveformPointerModifier)
         ) {
-            val contentW = size.width
-            val contentH = size.height
-
-            val inactiveColor = color.outlineVariant
-            val activeColor = color.primary
-
-            val viewportCenterGlobalX = (scrollState.value + (viewportWidthPx / 2f)).coerceIn(0f, contentW)
-
-            var x = padStartPx
-            for (i in 0 until barCount) {
-                val amp = displayAmps.getOrNull(i) ?: 0f
-                val barH = max(contentH * 0.06f, contentH * amp * 0.92f)
-                val top = (contentH - barH) / 2f
-                val left = x
-                val centerOfBar = left + barWidthPx / 2f
-
-                val rectColor = if (centerOfBar <= viewportCenterGlobalX) activeColor else inactiveColor
-
+            val playhead = scroll.value + startPadding
+            for (index in 0 until barCount) {
+                val peak = (staticAmps?.getOrNull(index) ?: 0f) / maxPeak
+                val height = maxOf(1.dp.toPx(), size.height * peak * 0.92f)
+                val center = startPadding + (index + 0.5f) * slotWidth
                 drawRoundRect(
-                    color = rectColor,
-                    topLeft = Offset(left, top),
-                    size = androidx.compose.ui.geometry.Size(barWidthPx, barH),
-                    cornerRadius = CornerRadius(barWidthPx / 2f, barWidthPx / 2f)
+                    color = if (center <= playhead) colors.primary else colors.outlineVariant,
+                    topLeft = Offset(center - barWidthPx / 2f, (size.height - height) / 2f),
+                    size = Size(barWidthPx, height),
+                    cornerRadius = CornerRadius(barWidthPx / 2f)
                 )
-                x += barWidthPx + spacingPx
             }
 
-            val rectWidth = 10f
-            val rectLeft = viewportCenterGlobalX - rectWidth / 2f
-
+            val markerWidth = 3.dp.toPx()
             drawRoundRect(
-                color = color.secondary,
-                topLeft = Offset(rectLeft, 0f),
-                size = Size(rectWidth, contentH),
-                cornerRadius = CornerRadius(rectWidth / 2f, rectWidth / 2f)
+                color = colors.secondary,
+                topLeft = Offset(playhead - markerWidth / 2f, 0f),
+                size = Size(markerWidth, size.height),
+                cornerRadius = CornerRadius(markerWidth / 2f)
             )
         }
-
     }
 }
-
