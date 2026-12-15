@@ -7,7 +7,7 @@ import android.media.MediaMuxer
 import java.io.File
 import java.nio.ByteOrder
 
-/** Encodes canonical PCM WAV into MPEG-4/AAC for editor exports. */
+/** Encodes canonical PCM WAV into MPEG-4/AAC. */
 object AacFinalEncoder {
 
     private const val FRAMES_PER_BUFFER = 1_024
@@ -54,7 +54,8 @@ object AacFinalEncoder {
 
             val shorts = ShortArray(FRAMES_PER_BUFFER * channels)
             val info = MediaCodec.BufferInfo()
-            var presentationUs = 0L
+            var submittedFrames = 0L
+            var samplesWritten = 0
             var inputDone = false
             var outputDone = false
             var stalls = 0
@@ -68,7 +69,10 @@ object AacFinalEncoder {
                     if (inputIndex >= 0) {
                         val input = codec.getInputBuffer(inputIndex) ?: return false
                         input.clear()
-                        val frames = reader.readFrames(shorts, FRAMES_PER_BUFFER)
+                        val capacityFrames = minOf(FRAMES_PER_BUFFER, input.remaining() / (channels * 2))
+                        if (capacityFrames == 0) return false
+                        val frames = reader.readFrames(shorts, capacityFrames)
+                        val presentationUs = submittedFrames * 1_000_000L / sampleRate
                         if (frames <= 0) {
                             codec.queueInputBuffer(
                                 inputIndex, 0, 0, presentationUs,
@@ -82,14 +86,19 @@ object AacFinalEncoder {
                             codec.queueInputBuffer(
                                 inputIndex, 0, values * 2, presentationUs, 0
                             )
-                            presentationUs += frames * 1_000_000L / sampleRate
+                            submittedFrames += frames
                         }
                         submitted = true
                     }
                 }
 
+                // Feed the next block immediately if the encoder can accept it.
+                // Waiting for output after each input block slows down long saves.
+                var outputTimeout = if (submitted && !inputDone) 0L else TIMEOUT_US
                 while (!outputDone) {
-                    when (val outputIndex = codec.dequeueOutputBuffer(info, TIMEOUT_US)) {
+                    val outputIndex = codec.dequeueOutputBuffer(info, outputTimeout)
+                    outputTimeout = 0L
+                    when (outputIndex) {
                         MediaCodec.INFO_TRY_AGAIN_LATER -> break
                         MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             if (muxerStarted) return false
@@ -112,6 +121,7 @@ object AacFinalEncoder {
                                     output.position(info.offset)
                                     output.limit(info.offset + info.size)
                                     muxer.writeSampleData(track, output, info)
+                                    samplesWritten++
                                     wroteOutput = true
                                 }
                             }
@@ -126,7 +136,7 @@ object AacFinalEncoder {
                 stalls = if (submitted || wroteOutput) 0 else stalls + 1
             }
 
-            if (!outputDone || !muxerStarted) return false
+            if (!outputDone || !muxerStarted || samplesWritten == 0) return false
             muxer.stop()
             return target.length() > 0L
         } catch (_: Exception) {
