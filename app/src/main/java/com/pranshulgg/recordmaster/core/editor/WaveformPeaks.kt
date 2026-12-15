@@ -11,6 +11,21 @@ object WaveformPeaks {
 
     private const val CHUNK_FRAMES = 4_096
 
+    internal class Timeline(private val durationUs: Long, barCount: Int) {
+        init {
+            require(durationUs > 0 && barCount > 0)
+        }
+
+        val peaks = FloatArray(barCount)
+
+        fun add(timeUs: Long, peak: Float) {
+            if (timeUs < 0 || timeUs >= durationUs) return
+            val bar = ((timeUs.toDouble() / durationUs) * peaks.size).toInt()
+                .coerceAtMost(peaks.lastIndex)
+            peaks[bar] = max(peaks[bar], peak.coerceIn(0f, 1f))
+        }
+    }
+
     fun fromWav(file: File, barCount: Int): FloatArray {
         require(barCount > 0) { "Bar count must be positive" }
         val info = WavAudio.inspect(file)
@@ -39,7 +54,7 @@ object WaveformPeaks {
                 for (index in 0 until read * info.channels) {
                     peak = max(peak, abs(buffer[index].toFloat() / 32_768f))
                 }
-                peaks[bar] = peak
+                peaks[bar] = max(peaks[bar], peak)
                 framesRead += read.toLong()
                 if (framesRead >= targetFrame) bar++
             }
