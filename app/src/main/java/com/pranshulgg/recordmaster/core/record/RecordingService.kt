@@ -113,8 +113,10 @@ class RecordingService : Service() {
                 return if (playback == null) START_STICKY else START_NOT_STICKY
             }
             ACTION_STOP -> {
-                RecordingController.instance?.stop()
-                stopSelf()
+                val controller = RecordingController.instance
+                controller?.stop()
+                if (controller?.saving?.value != true) stopSelf()
+                else refreshNow()
                 return START_NOT_STICKY
             }
         }
@@ -280,6 +282,11 @@ class RecordingService : Service() {
                     delay(250)
                     continue
                 }
+                if (controller?.saving?.value == true) {
+                    notify(savingNotification())
+                    delay(1000)
+                    continue
+                }
                 if (state == null || !state.isRecording) {
                     stopSelf()
                     break
@@ -293,12 +300,20 @@ class RecordingService : Service() {
     }
 
     private fun refreshNow() {
-        val state = RecordingController.instance?.state?.value ?: run {
+        val controller = RecordingController.instance ?: run {
             stopSelf()
             return
         }
-        notify(buildNotification(state))
+        notify(if (controller.saving.value) savingNotification() else buildNotification(controller.state.value))
     }
+
+    private fun savingNotification(): Notification =
+        NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle(getString(R.string.recording_saving))
+            .setSmallIcon(R.drawable.ic_stat_recording)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .build()
 
     private fun notify(notification: Notification) {
         val manager = getSystemService(NotificationManager::class.java)

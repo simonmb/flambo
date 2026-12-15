@@ -12,6 +12,7 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
 import android.util.Log
+import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.pranshulgg.recordmaster.RecordMasterApp
 import com.pranshulgg.recordmaster.R
@@ -94,6 +95,8 @@ class RecordingController(
     private val startMutex = Mutex()
     private val _playbackStarting = MutableStateFlow(false)
     val playbackStarting: StateFlow<Boolean> = _playbackStarting.asStateFlow()
+    private val _saving = MutableStateFlow(false)
+    val saving: StateFlow<Boolean> = _saving.asStateFlow()
     @Volatile
     private var activePlayback: PlaybackCaptureSession? = null
 
@@ -245,7 +248,7 @@ class RecordingController(
     }
 
     private suspend fun startMicrophone(config: RecordingConfig, noiseReduction: Boolean): Boolean {
-        if (_state.value.isRecording) return false
+        if (_state.value.isRecording || _saving.value) return false
         if (!hasRecordAudioPermission()) return false
 
         val plan = RecordingPipelinePlanner.plan(config, capabilityProber.probe())
@@ -275,7 +278,7 @@ class RecordingController(
     }
 
     internal fun requestPlayback(result: Intent, source: PlaybackSource) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || _state.value.isRecording ||
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || _state.value.isRecording || _saving.value ||
             !startMutex.tryLock()
         ) return
         _lastStartError.value = null
@@ -700,7 +703,7 @@ class RecordingController(
     suspend fun startFromPreferences(): Boolean {
         if (!startMutex.tryLock()) return false
         try {
-            if (_state.value.isRecording || !hasRecordAudioPermission()) return false
+            if (_state.value.isRecording || _saving.value || !hasRecordAudioPermission()) return false
             val app = appContext as? RecordMasterApp ?: return false
             val config = app.prefs.recordingConfig()
             val noiseReduction = app.prefs.noiseReductionFlow.first()
@@ -825,6 +828,7 @@ class RecordingController(
         val current = _state.value
         if (!current.isRecording) return
 
+        _saving.value = true
         amplitudeJob?.cancel()
         reviewJob?.cancel()
         chunkRotationJob?.cancel()
@@ -846,6 +850,7 @@ class RecordingController(
         val finalExtension = activePlan?.finalExtension ?: RecordingFormat.DEFAULT.extension
         val encodingBitRate = activePlan?.effectiveConfig?.quality?.bitRate
             ?: RecordingQuality.HIGH.bitRate
+        val playback = activePlayback
 
         _state.value = RecorderState()
         _pendingBookmarks.value = emptyList()
@@ -857,94 +862,102 @@ class RecordingController(
         activeInputDevice = null
         activeLocation = null
         activePlayback = null
+        activePlan = null
         bluetoothRoute.release()
-        stopForegroundService()
+        playback?.let {
+            it.invalid = true
+            runCatching { it.projection.stop() }
+        }
 
-        if (finalized.isEmpty() || duration < MIN_SAVE_DURATION_MS) {
+        fun reportError(message: String) {
+            if (onError != null) onError(message)
+            else Toast.makeText(appContext, message, Toast.LENGTH_LONG).show()
+        }
+
+        if (finalized.isEmpty() || (playback == null && duration < MIN_SAVE_DURATION_MS)) {
             finalized.forEach { runCatching { it.file.delete() } }
             oldReviewFile?.let { runCatching { it.delete() } }
             runCatching { sessionDir?.deleteRecursively() }
             Log.w(TAG, "Discarding recording: finalized=${finalized.size} duration=${duration}ms")
+            stopForegroundService()
+            _saving.value = false
             scope.launch {
-                onError?.invoke(
-                    if (duration < MIN_SAVE_DURATION_MS) "Recording was too short to save."
-                    else "Nothing to save - the recording was empty."
+                reportError(
+                    if (playback == null && duration < MIN_SAVE_DURATION_MS) "Recording was too short to save."
+                    else appContext.getString(R.string.recording_save_empty)
                 )
             }
             return
         }
 
         scope.launch(Dispatchers.IO) {
-            val merged = File(
-                repository.recordingsDir(),
-                "${RecordingRepository.TEMP_PREFIX}${System.currentTimeMillis()}_merged.$mergeExtension"
-            )
-            if (!mergeChunks(finalized, merged, mergeStrategy)) {
-                runCatching { merged.delete() }
-                finalized.forEach { runCatching { it.file.delete() } }
-                runCatching { sessionDir?.deleteRecursively() }
-                withContext(Dispatchers.Main) {
-                    onError?.invoke("Couldn't save this recording. Please try again.")
-                }
-                return@launch
-            }
-            if (!merged.exists() || merged.length() <= 0L) {
-                runCatching { merged.delete() }
-                finalized.forEach { runCatching { it.file.delete() } }
-                runCatching { sessionDir?.deleteRecursively() }
-                withContext(Dispatchers.Main) {
-                    onError?.invoke("Nothing to save - the recording was empty.")
-                }
-                return@launch
-            }
-
-            // FLAC/Vorbis/Opus encode once, after the WAV chunks are merged.
-            // M4A and WAV keep the previous zero-copy/stream-copy behavior.
-            val output = if (finalEncoding == FinalAudioEncoding.NONE) {
-                merged
-            } else {
-                val encoded = File(
-                    repository.recordingsDir(),
-                    "${RecordingRepository.TEMP_PREFIX}${System.currentTimeMillis()}_final.$finalExtension"
+            val saved = try {
+                val merged = File.createTempFile(
+                    RecordingRepository.TEMP_PREFIX, ".$mergeExtension", repository.recordingsDir()
                 )
-                val encodedOk = FinalAudioEncoder.encode(
-                    merged,
-                    encoded,
-                    finalEncoding,
-                    encodingBitRate
-                )
-                runCatching { merged.delete() }
-                if (!encodedOk || !encoded.exists() || encoded.length() == 0L) {
-                    runCatching { encoded.delete() }
-                    withContext(Dispatchers.Main) {
-                        onError?.invoke("Couldn't encode this recording. Please try again.")
+                try {
+                    check(mergeChunks(finalized, merged, mergeStrategy) && merged.length() > 0) {
+                        "Could not merge captured audio"
                     }
-                    return@launch
+                    val output = if (finalEncoding == FinalAudioEncoding.NONE) {
+                        RecordingOutput(merged)
+                    } else {
+                        val encoded = File.createTempFile(
+                            RecordingRepository.TEMP_PREFIX, ".$finalExtension", repository.recordingsDir()
+                        )
+                        val result = RecordingOutput.encode(
+                            merged, encoded, recoverAsWav = playback != null
+                        ) { source, target ->
+                            FinalAudioEncoder.encode(source, target, finalEncoding, encodingBitRate)
+                        }
+                        checkNotNull(result) { "Could not encode captured audio" }
+                    }
+                    try {
+                        val recording = finalizeRecording(
+                            tempFile = output.file,
+                            peaks = peaks,
+                            durationMs = duration,
+                            qualityName = qualityName,
+                            preferredTitle = titleToUse,
+                            bookmarks = bookmarks,
+                            location = location
+                        )
+                        finalized.forEach { runCatching { it.file.delete() } }
+                        runCatching { sessionDir?.deleteRecursively() }
+                        recording to output.recoveredAsWav
+                    } finally {
+                        runCatching { output.file.delete() }
+                    }
+                } finally {
+                    runCatching { merged.delete() }
                 }
-                encoded
+            } catch (e: Exception) {
+                // Leave the original chunks intact until the file and database row are saved.
+                Log.e(TAG, "Recording could not be saved", e)
+                null
+            } finally {
+                oldReviewFile?.let { runCatching { it.delete() } }
+                withContext(Dispatchers.Main) {
+                    stopForegroundService()
+                    _saving.value = false
+                }
             }
-
-            finalizeRecording(
-                tempFile = output,
-                peaks = peaks,
-                durationMs = duration,
-                qualityName = qualityName,
-                preferredTitle = titleToUse,
-                bookmarks = bookmarks,
-                location = location,
-                onSaved = onSaved
-            )
-            finalized.forEach { runCatching { it.file.delete() } }
-            oldReviewFile?.let { runCatching { it.delete() } }
-            // Take is safely on disk: clear the staging session. On merge or
-            // encode failure the chunks stay for crash recovery to pick up.
-            runCatching { sessionDir?.deleteRecursively() }
+            withContext(Dispatchers.Main) {
+                if (saved == null) {
+                    reportError(appContext.getString(R.string.recording_save_failed))
+                } else {
+                    if (saved.second) {
+                        Toast.makeText(appContext, R.string.recording_saved_as_wav, Toast.LENGTH_LONG).show()
+                    }
+                    onSaved?.invoke(saved.first)
+                }
+            }
         }
     }
 
     @Synchronized
     fun cancel() {
-        if (_playbackStarting.value && !_state.value.isRecording) return
+        if (_saving.value || (_playbackStarting.value && !_state.value.isRecording)) return
         amplitudeJob?.cancel()
         reviewJob?.cancel()
         chunkRotationJob?.cancel()
@@ -1133,32 +1146,19 @@ class RecordingController(
         qualityName: String,
         preferredTitle: String? = null,
         bookmarks: List<Long> = emptyList(),
-        location: RecordingLocation? = null,
-        onSaved: ((Recording) -> Unit)? = null
-    ) {
+        location: RecordingLocation? = null
+    ): Recording {
         val peaksString = peaks.takeLast(120)
             .joinToString(",") { String.format(Locale.US, "%.3f", it) }
 
         val baseTitle = sanitizeFileName(
             preferredTitle ?: generateRecordingName(System.currentTimeMillis())
         )
-        var actualFile = tempFile
-        try {
-            val target = getUniqueFile(
-                tempFile.parentFile ?: repository.recordingsDir(),
-                baseTitle,
-                tempFile.extension
-            )
-            if (target.absolutePath != tempFile.absolutePath) {
-                actualFile = if (tempFile.renameTo(target)) {
-                    target
-                } else {
-                    tempFile.copyTo(target, overwrite = true)
-                    runCatching { tempFile.delete() }
-                    target
-                }
-            }
-        } catch (_: Exception) {
+        val actualFile = getUniqueFile(
+            tempFile.parentFile ?: repository.recordingsDir(), baseTitle, tempFile.extension
+        )
+        if (!tempFile.renameTo(actualFile)) {
+            tempFile.copyTo(actualFile)
         }
 
         val finalTitle = actualFile.nameWithoutExtension.ifBlank { baseTitle }
@@ -1183,8 +1183,6 @@ class RecordingController(
             runCatching { repository.addBookmark(id, timestamp) }
         }
         runCatching { MetadataHelper.writeTags(saved) }
-        withContext(Dispatchers.Main) {
-            onSaved?.invoke(saved)
-        }
+        return saved
     }
 }
