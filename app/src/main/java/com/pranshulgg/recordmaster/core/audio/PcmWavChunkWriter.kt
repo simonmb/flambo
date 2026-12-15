@@ -38,7 +38,9 @@ class PcmWavChunkWriter {
         sampleRate: Int,
         channels: Int,
         audioSource: Int,
-        preferredDevice: AudioDeviceInfo? = null
+        preferredDevice: AudioDeviceInfo? = null,
+        createRecord: ((channelMask: Int, bufferBytes: Int) -> AudioRecord)? = null,
+        captureAllowed: () -> Boolean = { true }
     ): Boolean {
         if (running || readerThread?.isAlive == true) return false
         if (sampleRate <= 0 || (channels != 1 && channels != 2)) return false
@@ -74,13 +76,11 @@ class PcmWavChunkWriter {
             raf.setLength(HEADER_SIZE.toLong())
             raf.seek(HEADER_SIZE.toLong())
 
-            record = AudioRecord(
-                audioSource,
-                sampleRate,
-                channelConfig,
-                AudioFormat.ENCODING_PCM_16BIT,
-                bufferSize
-            )
+            record = if (createRecord == null) {
+                AudioRecord(audioSource, sampleRate, channelConfig, AudioFormat.ENCODING_PCM_16BIT, bufferSize)
+            } else {
+                createRecord(channelConfig, bufferSize)
+            }
             if (record.state != AudioRecord.STATE_INITIALIZED) {
                 throw IllegalStateException("AudioRecord failed to initialize")
             }
@@ -103,7 +103,7 @@ class PcmWavChunkWriter {
             this.peakAmplitude = 0
             this.running = true
 
-            val thread = Thread { readLoop(activeRecord, activeRaf, bufferSize) }
+            val thread = Thread { readLoop(activeRecord, activeRaf, bufferSize, captureAllowed) }
             thread.isDaemon = true
             this.readerThread = thread
             thread.start()
@@ -172,11 +172,17 @@ class PcmWavChunkWriter {
     /** Latest 16-bit peak observed by the reader loop, in 0..32767. */
     fun peekAmplitude(): Int = peakAmplitude.coerceIn(0, 32767)
 
-    private fun readLoop(record: AudioRecord, raf: RandomAccessFile, bufferSize: Int) {
+    private fun readLoop(
+        record: AudioRecord,
+        raf: RandomAccessFile,
+        bufferSize: Int,
+        captureAllowed: () -> Boolean
+    ) {
         val buffer = ByteArray(bufferSize)
         try {
-            while (running) {
+            while (running && captureAllowed()) {
                 val read = record.read(buffer, 0, buffer.size)
+                if (!captureAllowed()) break
                 if (read > 0) {
                     raf.write(buffer, 0, read)
                     dataBytes += read.toLong()
