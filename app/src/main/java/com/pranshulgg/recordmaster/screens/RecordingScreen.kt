@@ -104,6 +104,7 @@ fun RecordingScreen(onDone: () -> Unit) {
 
     val isRecording = recorderState.isRecording
     val playbackStarting by controller.playbackStarting.collectAsState()
+    val isSaving by controller.saving.collectAsState()
     val recordingError by controller.lastStartError.collectAsState()
     val projectionDeniedMessage = stringResource(R.string.playback_projection_denied)
     val playbackStartError = stringResource(R.string.playback_start_error)
@@ -124,7 +125,8 @@ fun RecordingScreen(onDone: () -> Unit) {
         mutableStateOf(playbackPrefs.getString("package_name", null))
     }
     var selectedApp by remember { mutableStateOf<PlaybackApp?>(null) }
-    val sourceControlsEnabled = !isRecording && !isStarting && !permissionsInFlight && !playbackStarting
+    val sourceControlsEnabled =
+        !isRecording && !isStarting && !permissionsInFlight && !playbackStarting && !isSaving
     var showConfirmDeleteDialog by remember { mutableStateOf(false) }
     var showMicrophonePicker by remember { mutableStateOf(false) }
     var microphoneOptions by remember { mutableStateOf(listOf(MicrophoneInput.DEFAULT)) }
@@ -403,7 +405,7 @@ fun RecordingScreen(onDone: () -> Unit) {
                     .padding(14.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                if (!isRecording && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                if (!isRecording && !isSaving && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     Column(Modifier.fillMaxWidth()) {
                         Text(stringResource(R.string.playback_source), style = MaterialTheme.typography.labelLarge)
                         Row(
@@ -488,7 +490,17 @@ fun RecordingScreen(onDone: () -> Unit) {
                         .background(MaterialTheme.colorScheme.surfaceContainer),
                     contentAlignment = Alignment.Center
                 ) {
-                    Waveform(amplitudes = amplitudes)
+                    if (isSaving) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            CircularProgressIndicator()
+                            Text(stringResource(R.string.recording_saving))
+                        }
+                    } else {
+                        Waveform(amplitudes = amplitudes)
+                    }
                 }
 
 
@@ -584,9 +596,6 @@ fun RecordingScreen(onDone: () -> Unit) {
                             }
                         },
                         onSave = {
-                            coroutineScope.launch {
-                                showSnack("Saving recording…")
-                            }
                             controller.stop(
                                 onSaved = { recording ->
                                     coroutineScope.launch {
