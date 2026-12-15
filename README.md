@@ -157,6 +157,34 @@ MVVM throughout: `ViewModel` + `StateFlow` UI state, repository pattern, thin pl
 > [!IMPORTANT]
 > When enabling system-sound capture, Android shows a *screen-recording* consent dialog. Flambo only captures audio — no pixels are ever read (the codebase contains no virtual display; the MediaProjection token feeds `AudioPlaybackCaptureConfiguration` exclusively).
 
+## Internal audio recording
+
+On Android 10 or later, open the recording screen and choose **Audio source → Internal audio**. **All applications** is the default for internal audio. Choose **Single application** to select a specific app by name or package, then tap **Record** and approve Android’s capture dialog. Flambo remembers the last package you selected. The source stays fixed until you end the take, and the selected app appears in the recorder and recording notification. The microphone remains available on Android 7 and later.
+
+The picker shows apps visible to Android’s package manager, including apps with launcher activities in the current profile. It does not request broad package visibility. Use **Refresh** after installing or removing apps. Android does not expose a reliable list of other apps that are running. If you grant optional **Usage Access** in Android Settings, Flambo sorts apps used in the past seven days first and marks them **Recently used**. App discovery takes place on-device.
+
+Flambo resolves the package’s current UID when capture starts and gives Android’s playback capture API that one UID. Apps sharing a UID are ineligible because Android would mix their audio. A stopped app produces silence and can resume contributing if it restarts under the same UID. Flambo ends the take if the package is removed or replaced. If Android revokes consent, Flambo ends the take and keeps any usable audio already recorded.
+
+Capture requires `RECORD_AUDIO`, fresh MediaProjection consent and a media-projection foreground service. Flambo attaches the consent token only to the audio input. Playback must be capturable media, games or unknown-usage audio in the same Android profile. Protected audio, app opt-outs and ineligible usages such as calls produce silence. You can switch apps while recording. Screen-off recording depends on the device, the playback app and Android’s projection policy. On Android versions that automatically revoke projection on screen lock, locking ends the take. Internal audio uses the existing quality, output format and post-processing pipeline. Microphone routes and microphone noise suppression apply to microphone takes.
+
+## Build and install a CI preview
+
+Open the fork’s **Actions → Flambo Android CI**. Pushes to the feature branch and pull requests start the workflow automatically. Select **Run workflow** and the feature branch for a manual build. The workflow initializes submodules, uses JDK 21 with Android SDK 36, NDK 27.0.12077973 and CMake 3.22.1, then runs the JVM tests and Android lint. It builds and verifies a single APK for arm64-v8a, armeabi-v7a and x86_64.
+
+Open a successful run and download the **Flambo-universal** artifact from **Artifacts**. Extract `Flambo-universal.apk` and compare its SHA-256 against `Flambo-universal.apk.sha256`. Open the APK on your device and allow installs from that source if Android prompts you. Artifacts are available for 14 days.
+
+With repository signing secrets configured, CI uses the existing release signing setup. Otherwise each workflow run creates a temporary signing key. An official release or a preview signed by a different key cannot update in place. Export recordings and other important app data before uninstalling a differently signed copy. For repeat installs and updates without uninstalling, configure a consistent signing key.
+
+### Device verification checklist
+
+The JVM suite verifies source selection fails closed and checks playback format planning. Run these checks on compatible Android hardware to verify OS mixing and device behavior:
+
+- Play distinct tones in two capturable apps. Record one app and confirm its tone is present while the other is absent. Stop the selected tone and confirm the remaining audio is silent. Repeat with **All applications** and confirm both tones are present.
+- Switch apps, then lock the phone. Confirm playback capture follows Android’s projection policy and that a revocation ends the take visibly.
+- Terminate and restart the selected app while the other plays. Uninstall or reinstall the selected app with a different UID and verify the take ends instead of switching sources.
+- Repeat with an app or fixture that opts out. Deny the system consent prompt, then repeat and revoke an active projection from Android’s system controls.
+- Save and play back recordings in each format, run offline transcription, and exercise the editor and enhancement tools. Repeat a microphone take on Android 9 or earlier.
+
 ## Shortcuts & automation
 
 Recording is reachable without opening the app:
