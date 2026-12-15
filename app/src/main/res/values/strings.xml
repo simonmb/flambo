@@ -44,5 +44,9 @@
     <string name="playback_target_unavailable">The selected app is unavailable or shares an Android UID. Select a different app.</string>
     <string name="playback_target_changed">The selected app changed or was removed. Internal audio capture stopped.</string>
     <string name="playback_permission_required">Android requires audio recording permission for internal audio.</string>
-    <string name="playback_capture_policy">Android and individual apps may block playback capture. Blocked audio is silent.</string>
+    <string name="playback_capture_policy">Android calls its permission prompt screen sharing. Flambo uses it for audio only. Some apps block audio capture.</string>
+    <string name="recording_saving">Saving recording…</string>
+    <string name="recording_save_empty">No audio data was received, so this recording could not be saved.</string>
+    <string name="recording_save_failed">Couldn’t save this recording. If audio was captured, Flambo will offer recovery the next time it starts.</string>
+    <string name="recording_saved_as_wav">Saved as WAV because the selected format could not be encoded.</string>
 </resources>
