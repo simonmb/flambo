@@ -55,6 +55,34 @@ class RecordingPipelinePlannerTest {
     }
 
     @Test
+    fun playbackKeepsM4aAndStereoWithAnIndependentPcmInput() {
+        val config = RecordingConfig(
+            channels = RecordingChannels.STEREO,
+            input = MicrophoneInput.fromStoredId("bt:00:11:22")
+        )
+        val plan = RecordingPipelinePlanner.plan(
+            config,
+            snapshot(defaultMaxInputChannels = 1).copy(inputEnumerationAvailable = false),
+            playback = true
+        )
+        assertTrue(plan.canStart)
+        assertEquals(RecordingChannels.STEREO, plan.effectiveConfig.channels)
+        assertEquals(config.quality, plan.effectiveConfig.quality)
+        assertEquals(RecordingCaptureStrategy.PCM_WAV, plan.captureStrategy)
+        assertEquals(RecordingMergeStrategy.WAV_PCM_CONCAT, plan.mergeStrategy)
+        assertEquals(FinalAudioEncoding.AAC, plan.finalEncoding)
+        assertEquals("wav", plan.chunkExtension)
+        assertEquals("m4a", plan.finalExtension)
+    }
+
+    @Test
+    fun playbackRequiresAndroid10WhileMicrophoneStillWorks() {
+        val oldDevice = snapshot(sdkInt = 28)
+        assertFalse(RecordingPipelinePlanner.plan(RecordingConfig.DEFAULT, oldDevice, playback = true).canStart)
+        assertTrue(RecordingPipelinePlanner.plan(RecordingConfig.DEFAULT, oldDevice).canStart)
+    }
+
+    @Test
     fun wavPlanSelectsPcmCaptureAndWavMergeWithoutFinalEncode() {
         val plan = RecordingPipelinePlanner.plan(
             RecordingConfig(format = RecordingFormat.WAV_PCM),
