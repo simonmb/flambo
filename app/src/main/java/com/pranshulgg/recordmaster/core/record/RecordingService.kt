@@ -99,7 +99,7 @@ class RecordingService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_PLAYBACK -> {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && intent != null) startPlayback(intent)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) startPlayback(intent)
                 return START_NOT_STICKY
             }
             ACTION_PAUSE -> {

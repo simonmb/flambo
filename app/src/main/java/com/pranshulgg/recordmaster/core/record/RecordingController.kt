@@ -102,6 +102,7 @@ class RecordingController(
     private val bluetoothRoute = BluetoothAudioRoute(appContext)
 
     private var recorder: MediaRecorder? = null
+    @Volatile
     private var wavWriter: PcmWavChunkWriter? = null
     private var activePlan: RecordingPipelinePlan? = null
     private var activeInput: MicrophoneInput = MicrophoneInput.DEFAULT
@@ -697,14 +698,18 @@ class RecordingController(
 
     /** Reads one immutable preference snapshot, then hands it to the planner. */
     suspend fun startFromPreferences(): Boolean {
-        if (_state.value.isRecording) return false
-        if (!hasRecordAudioPermission()) return false
-        val app = appContext as? RecordMasterApp ?: return false
-        val config = app.prefs.recordingConfig()
-        val noiseReduction = app.prefs.noiseReductionFlow.first()
-        // Name generation scans recordings dir; keep file IO off the main thread.
-        pendingTitle = withContext(Dispatchers.IO) { generateRecordingName(System.currentTimeMillis()) }
-        return start(config, noiseReduction)
+        if (!startMutex.tryLock()) return false
+        try {
+            if (_state.value.isRecording || !hasRecordAudioPermission()) return false
+            val app = appContext as? RecordMasterApp ?: return false
+            val config = app.prefs.recordingConfig()
+            val noiseReduction = app.prefs.noiseReductionFlow.first()
+            // Name generation scans recordings dir; keep file IO off the main thread.
+            pendingTitle = withContext(Dispatchers.IO) { generateRecordingName(System.currentTimeMillis()) }
+            return startMicrophone(config, noiseReduction)
+        } finally {
+            startMutex.unlock()
+        }
     }
 
     /** Automation entry point: start a take, or finish the current one. */
@@ -975,7 +980,7 @@ class RecordingController(
             val samples = mutableListOf<Float>()
             while (_state.value.isRecording && !_state.value.isPaused) {
                 val playback = activePlayback
-                if (playback != null && synchronized(this@RecordingController) { wavWriter?.isActive == false }) {
+                if (playback != null && wavWriter?.readFailed == true) {
                     interruptPlayback(playback, appContext.getString(R.string.playback_stopped))
                     break
                 }
