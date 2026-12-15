@@ -998,7 +998,7 @@ class RecordingController(
                     break
                 }
                 val raw = if (activePlan?.captureStrategy == RecordingCaptureStrategy.PCM_WAV) {
-                    wavWriter?.peekAmplitude() ?: 0
+                    wavWriter?.takePeakAmplitude() ?: 0
                 } else {
                     try {
                         recorder?.maxAmplitude ?: 0
@@ -1011,7 +1011,8 @@ class RecordingController(
                     0f
                 } else {
                     val db = 20 * log10(raw / 32768.0)
-                    ((db + 60) / 60.0).coerceIn(0.0, 1.0).toFloat()
+                    val floor = if (playback == null) 60.0 else 90.0
+                    ((db + floor) / floor).coerceIn(0.0, 1.0).toFloat()
                 }
 
                 val amplitude = if (playback == null && normalized < 0.05f) {
